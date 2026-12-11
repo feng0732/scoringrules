@@ -7,10 +7,14 @@ from scoringrules.core.stats import (
     _gev_pdf,
     _gpd_pdf,
     _hypergeo_pdf,
+    _laplace_logpdf,
     _laplace_pdf,
+    _logis_logpdf,
     _logis_pdf,
     _logis_cdf,
+    _logsumexp,
     _negbinom_pdf,
+    _norm_logpdf,
     _norm_pdf,
     _norm_cdf,
     _pois_pdf,
@@ -39,9 +43,13 @@ def clogs_ensemble(
     a_z = (a - fct) / bw
     b_z = (b - fct) / bw
 
-    dens = _norm_pdf(z, xp=xp) / bw
-    dens = xp.mean(dens, axis=-1)
-    s1 = -xp.log(dens)
+    # mean log density of the Gaussian kernels, in log space so far-tail
+    # observations do not underflow every kernel density to zero
+    log_dens = _logsumexp(_norm_logpdf(z, xp=xp) - xp.log(bw), xp=xp, axis=-1)
+    log_dens = log_dens - xp.log(
+        xp.asarray(z.shape[-1], dtype=xp.float_dtype(bw), device=xp.device(bw))
+    )
+    s1 = -log_dens
 
     F_a = _norm_cdf(a_z, xp=xp)
     F_a = xp.mean(F_a, axis=-1)
@@ -219,8 +227,7 @@ def laplace(
     """Compute the logarithmic score for the laplace distribution."""
     obs, mu, sigma = map(xp.asarray, (obs, location, scale))
     ω = (obs - mu) / sigma
-    prob = _laplace_pdf(ω, xp=xp) / sigma
-    return -xp.log(prob)
+    return xp.log(sigma) - _laplace_logpdf(ω, xp=xp)
 
 
 def loglaplace(
@@ -250,8 +257,7 @@ def logistic(
     """Compute the logarithmic score for the logistic distribution."""
     mu, sigma, obs = map(xp.asarray, (mu, sigma, obs))
     ω = (obs - mu) / sigma
-    prob = _logis_pdf(ω, xp=xp) / sigma
-    return -xp.log(prob)
+    return xp.log(sigma) - _logis_logpdf(ω, xp=xp)
 
 
 def loglogistic(
@@ -299,10 +305,22 @@ def mixnorm(
     """Compute the logarithmic score for a mixture of normal distributions."""
     m, s, w, obs = map(xp.asarray, (m, s, w, obs))
 
+    # Log density of each component, combined with log-sum-exp. Working in log
+    # space keeps the score finite for far-tail observations, where every plain
+    # component density underflows and their weighted sum would be zero.
     z = (obs[..., None] - m) / s
-    prob = _norm_pdf(z, xp=xp) / s
-    prob = xp.sum(w * prob, axis=-1)
-    return -xp.log(prob)
+    log_comp = _norm_logpdf(z, xp=xp) - xp.log(s)
+    # A zero weight must contribute nothing: log(0) = -inf. Rounding zero up to
+    # the smallest positive float makes its log a large finite number, which the
+    # log-sum-exp rejects just as strongly (the contribution is below machine
+    # precision), and avoids a second elementwise ``where``. Rows whose weights
+    # are all zero have zero density and therefore an infinite score.
+    w_dtype = xp.float_dtype(w)
+    tiny = xp.asarray(xp.finfo(w_dtype).tiny, dtype=w_dtype, device=xp.device(w))
+    log_w = xp.log(xp.maximum(w, tiny))
+    log_dens = _logsumexp(log_w + log_comp, xp=xp, axis=-1)
+    any_weight = xp.any(w > 0.0, axis=-1)
+    return -xp.where(any_weight, log_dens, float("-inf"))
 
 
 def negbinom(
@@ -334,8 +352,9 @@ def normal(
 
     constant = -1.0 if negative else 1.0
     ω = (obs - mu) / sigma
-    prob = _norm_pdf(ω, xp=xp) / sigma
-    return constant * xp.log(prob)
+    # log density in log space: the plain pdf underflows in the far tail
+    log_prob = _norm_logpdf(ω, xp=xp) - xp.log(sigma)
+    return constant * log_prob
 
 
 def twopnormal(

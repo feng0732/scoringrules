@@ -3,6 +3,12 @@
 Used by the CRPS scores (``core/crps/_closed.py`` and ``_crps.py``) and the
 logarithmic scores (``core/logarithmic.py``). They take a keyword-only ``xp``
 augmented array-API namespace (see ``scoringrules.backend.get_namespace``).
+
+The log-density helpers (``_norm_logpdf``, ...) evaluate the log of the density
+directly in log space, so observations in the far tail keep a finite score:
+the plain pdfs underflow to zero there (the normal pdf vanishes for
+``|x| >~ 38`` in float64), which turns ``-log(pdf)`` into ``+inf`` even though
+the theoretical score is finite.
 """
 
 import typing as tp
@@ -16,6 +22,15 @@ def _norm_pdf(x: "ArrayLike", *, xp) -> "Array":
     return (1.0 / xp.sqrt(2.0 * xp.pi)) * xp.exp(-(x**2) / 2)
 
 
+def _norm_logpdf(x: "ArrayLike", *, xp) -> "Array":
+    """Log density of the standard normal distribution, evaluated in log space.
+
+    Unlike ``xp.log(_norm_pdf(x))`` it stays finite in the far tail, where the
+    density itself underflows.
+    """
+    return -0.5 * (xp.log(2.0 * xp.pi) + x**2)
+
+
 def _norm_cdf(x: "ArrayLike", *, xp) -> "Array":
     """Cumulative distribution function for the standard normal distribution."""
     return (1.0 + xp.erf(x / xp.sqrt(2.0))) / 2.0
@@ -26,9 +41,46 @@ def _laplace_pdf(x: "ArrayLike", *, xp) -> "Array":
     return xp.exp(-xp.abs(x)) / 2.0
 
 
+def _laplace_logpdf(x: "ArrayLike", *, xp) -> "Array":
+    """Log density of the standard laplace distribution, evaluated in log space.
+
+    ``xp.log(_laplace_pdf(x))`` underflows to ``-inf`` for ``|x| >~ 745``.
+    """
+    return -xp.abs(x) - xp.log(2.0)
+
+
 def _logis_pdf(x: "ArrayLike", *, xp) -> "Array":
     """Probability density function for the standard logistic distribution."""
     return xp.exp(-x) / (1 + xp.exp(-x)) ** 2
+
+
+def _softplus(x: "ArrayLike", *, xp) -> "Array":
+    """``log(1 + exp(x))``, numerically stable for large positive and negative ``x``."""
+    return xp.maximum(x, 0.0) + xp.log1p(xp.exp(-xp.abs(x)))
+
+
+def _logis_logpdf(x: "ArrayLike", *, xp) -> "Array":
+    """Log density of the standard logistic distribution, evaluated in log space.
+
+    ``xp.log(_logis_pdf(x))`` underflows to ``-inf`` for ``|x| >~ 745``.
+    """
+    return -x - 2.0 * _softplus(-x, xp=xp)
+
+
+def _logsumexp(x: "ArrayLike", *, xp, axis: int = -1) -> "Array":
+    """``log(sum(exp(x), axis))`` via the log-sum-exp trick.
+
+    Subtracting the row maximum before exponentiating keeps every ``exp`` finite
+    and non-zero, so the sum of component densities of a mixture keeps a finite
+    logarithm even when every plain component density would underflow. Rows that
+    are all ``-inf`` (e.g. mixtures of zero-weight components) stay ``-inf``;
+    ``NaN`` entries propagate, as in a plain ``log(sum(exp(x)))``.
+    """
+    m = xp.max(x, axis=axis, keepdims=True)
+    # weights summing to one for finite rows; for an all-``-inf`` row every
+    # weight is zero, so the row contributes nothing and only ``m`` remains
+    weights = xp.exp(x - xp.where(xp.isfinite(m), m, 0.0))
+    return xp.squeeze(m, axis=axis) + xp.log(xp.sum(weights, axis=axis))
 
 
 def _logis_cdf(x: "ArrayLike", *, xp) -> "Array":

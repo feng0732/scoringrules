@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pytest
 
@@ -698,3 +700,172 @@ def test_tt_grad_jax():
     fd = (f(jnp.asarray(1.2 + eps)) - f(jnp.asarray(1.2 - eps))) / (2 * eps)
     assert jnp.isfinite(g)
     np.testing.assert_allclose(float(g), float(fd), rtol=1e-3)
+
+
+# --- far-tail numerical stability -----------------------------------------
+# A single observation landing in the far tail used to underflow the forecast
+# density to zero, turning the mean log score of an otherwise ordinary batch
+# into +inf. The analytic scores stay finite for every standardized distance
+# representable as a finite float.
+TAIL_ZS = [-1e4, -1e3, -100.0, -40.0, 40.0, 100.0, 1e3, 1e4]
+
+
+def test_normal_tail_finite(backend, fa):
+    z = np.array(TAIL_ZS)
+    res = sr.logs_normal(fa(z), fa(0.0), fa(1.0))
+    assert_inferred(res, backend)
+    assert np.all(np.isfinite(np.asarray(res)))
+    expected = 0.5 * np.log(2 * np.pi) + 0.5 * z**2
+    np.testing.assert_allclose(np.asarray(res), expected, rtol=1e-12)
+
+
+def test_logistic_tail_finite(backend, fa):
+    z = np.array(TAIL_ZS)
+    res = sr.logs_logistic(fa(z), fa(0.0), fa(1.0))
+    assert_inferred(res, backend)
+    assert np.all(np.isfinite(np.asarray(res)))
+    # -log pdf of the standard logistic: |z| + 2 log(1 + exp(-|z|))
+    expected = np.abs(z) + 2 * np.log1p(np.exp(-np.abs(z)))
+    np.testing.assert_allclose(np.asarray(res), expected, rtol=1e-12)
+
+
+def test_laplace_tail_finite(backend, fa):
+    z = np.array(TAIL_ZS)
+    res = sr.logs_laplace(fa(z), fa(0.0), fa(1.0))
+    assert_inferred(res, backend)
+    assert np.all(np.isfinite(np.asarray(res)))
+    expected = np.abs(z) + np.log(2.0)
+    np.testing.assert_allclose(np.asarray(res), expected, rtol=1e-12)
+
+
+def test_mixnorm_tail_finite(backend, fa):
+    rng = np.random.default_rng(7)
+    m = rng.normal(size=5)
+    s = rng.uniform(0.2, 3.0, 5)
+    w = rng.uniform(size=5)
+    w /= w.sum()
+    z = np.array(TAIL_ZS)
+
+    res = sr.logs_mixnorm(fa(z), fa(m), fa(s), fa(w))
+    assert_inferred(res, backend)
+    assert np.all(np.isfinite(np.asarray(res)))
+
+    # stable long-double reference: log-sum-exp of the component log densities
+    zz = (z[:, None].astype(np.longdouble) - m.astype(np.longdouble)) / s.astype(
+        np.longdouble
+    )
+    log_comp = -0.5 * (
+        np.log(2 * np.pi, dtype=np.longdouble) + zz**2
+    ) - np.log(s.astype(np.longdouble)) + np.log(w.astype(np.longdouble))
+    row_max = np.max(log_comp, axis=-1, keepdims=True)
+    expected = -(
+        row_max.squeeze(-1)
+        + np.log(np.sum(np.exp(log_comp - row_max), axis=-1))
+    )
+    np.testing.assert_allclose(
+        np.asarray(res).astype(np.longdouble), expected, rtol=1e-12
+    )
+
+
+def test_ensemble_tail_finite(backend, fa):
+    rng = np.random.default_rng(11)
+    fct = rng.normal(size=50)
+    z = np.array(TAIL_ZS)
+    fcts = np.broadcast_to(fct, (len(z), fct.size)).copy()
+
+    res = sr.logs_ensemble(fa(z), fa(fcts))
+    assert_inferred(res, backend)
+    assert np.all(np.isfinite(np.asarray(res)))
+
+    # the KDE is a normal mixture with the Silverman bandwidth and equal weights
+    M = fct.size
+    sigmahat = np.std(fct, ddof=1)
+    iqr = np.subtract(*np.percentile(fct, [75, 25]))
+    bw = 1.06 * np.minimum(sigmahat, iqr / 1.34) * M ** (-1 / 5)
+    expected = sr.logs_mixnorm(
+        z, fcts, np.full(fcts.shape, bw), np.full(fcts.shape, 1 / M)
+    )
+    np.testing.assert_allclose(np.asarray(res), np.asarray(expected), rtol=1e-12)
+
+    # the conditional/censored likelihood variant shares the KDE density term.
+    # The far-tail rows also evaluate the pre-existing s2 term -log(1 - cons),
+    # which warns when cons rounds to one; that warning is unrelated to the fix.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        res_clogs = sr.clogs_ensemble(fa(z), fa(fcts), fa(-1e6), fa(1e6))
+    assert np.all(np.isfinite(np.asarray(res_clogs)))
+    np.testing.assert_allclose(
+        np.asarray(res_clogs), np.asarray(expected), rtol=1e-12, atol=1e-8
+    )
+
+
+def test_tail_batch_mean_finite(backend, fa):
+    # the reported scenario: one far-tail observation in an ordinary batch
+    rng = np.random.default_rng(13)
+    obs = rng.normal(size=100)
+    mu = rng.normal(size=100)
+    sigma = rng.uniform(0.3, 2.0, 100)
+    obs[0] = mu[0] + 1e4 * sigma[0]
+
+    for fn in (sr.logs_normal, sr.logs_logistic, sr.logs_laplace):
+        res = fn(fa(obs), fa(mu), fa(sigma))
+        assert np.isfinite(np.mean(np.asarray(res))), fn.__name__
+
+    fct = mu[:, None] + sigma[:, None] * rng.normal(size=(100, 50))
+    res = sr.logs_ensemble(fa(obs), fa(fct))
+    assert np.isfinite(np.mean(np.asarray(res)))
+
+
+def test_tail_unit_conversion(backend, fa):
+    # rescaling every quantity by c changes the log score only by +log(c),
+    # i.e. it still describes the same forecast quality
+    rng = np.random.default_rng(17)
+    obs = rng.normal(size=64)
+    mu = rng.normal(size=64)
+    sigma = rng.uniform(0.3, 2.0, 64)
+    obs[0] = mu[0] + 1e4 * sigma[0]
+    c = 2.54
+
+    for fn in (sr.logs_normal, sr.logs_logistic, sr.logs_laplace):
+        s0 = np.asarray(fn(fa(obs), fa(mu), fa(sigma)))
+        s1 = np.asarray(fn(fa(c * obs), fa(c * mu), fa(c * sigma)))
+        np.testing.assert_allclose(s1 - np.log(c), s0, rtol=1e-12, atol=1e-8)
+
+    M = 12
+    m = rng.normal(size=(64, M))
+    s = rng.uniform(0.2, 2.0, (64, M))
+    w = rng.uniform(size=(64, M))
+    w /= w.sum(axis=-1, keepdims=True)
+    s0 = np.asarray(sr.logs_mixnorm(fa(obs), fa(m), fa(s), fa(w)))
+    s1 = np.asarray(sr.logs_mixnorm(fa(c * obs), fa(c * m), fa(c * s), fa(w)))
+    np.testing.assert_allclose(s1 - np.log(c), s0, rtol=1e-12, atol=1e-8)
+
+    fct = rng.normal(size=(64, M))
+    s0 = np.asarray(sr.logs_ensemble(fa(obs), fa(fct)))
+    s1 = np.asarray(sr.logs_ensemble(fa(c * obs), fa(c * fct)))
+    np.testing.assert_allclose(s1 - np.log(c), s0, rtol=1e-12, atol=1e-8)
+
+
+def test_tail_numba_modes_agree(backend, fa):
+    # logs have no gufunc: every numba mode runs the same array implementation
+    rng = np.random.default_rng(19)
+    obs = rng.normal(size=32)
+    mu = rng.normal(size=32)
+    sigma = rng.uniform(0.3, 2.0, 32)
+    obs[0] = mu[0] + 1e4 * sigma[0]
+    fct = mu[:, None] + sigma[:, None] * rng.normal(size=(32, 20))
+
+    results = {}
+    for mode in (True, False, "auto"):
+        with sr.config_context(numba=mode):
+            results[mode] = (
+                np.asarray(sr.logs_normal(obs, mu, sigma)),
+                np.asarray(sr.logs_logistic(obs, mu, sigma)),
+                np.asarray(sr.logs_laplace(obs, mu, sigma)),
+                np.asarray(sr.logs_ensemble(obs, fct)),
+            )
+    ref = results["auto"]
+    for mode, res in results.items():
+        for got, want in zip(res, ref, strict=True):
+            np.testing.assert_array_equal(got, want, err_msg=f"numba={mode}")
+            assert np.all(np.isfinite(got))
