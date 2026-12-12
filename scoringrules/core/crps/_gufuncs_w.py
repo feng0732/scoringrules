@@ -129,26 +129,46 @@ def _crps_ensemble_nrg_w_gufunc(
 def _crps_ensemble_pwm_w_gufunc(
     obs: np.ndarray, fct: np.ndarray, w: np.ndarray, out: np.ndarray
 ):
-    """CRPS estimator based on the probability weighted moment (PWM) form."""
+    """CRPS estimator based on the probability weighted moment (PWM) form.
 
-    if np.isnan(obs):
+    The members are centred on the middle one before the weights
+    ``w_i / W - 2 w_i (C_i - w_i) / (W² - S)`` (``W = sum w``, ``S = sum w²``,
+    ``C`` the cumulative sum of ``w``) are applied: they sum to zero, so a
+    common offset cancels analytically instead of through a rounded
+    ``β_0 - 2β_1``. The differences, the products and the accumulators are
+    float64 for every input dtype, as on the array path, so float32 input
+    keeps its spread.
+    """
+    M = fct.shape[-1]
+
+    if np.isnan(obs) or M == 0:
         out[0] = np.nan
         return
 
+    obs64 = np.float64(obs)
+    centre = np.float64(fct[M // 2])
+    w_tot = 0.0
+    w_sq = 0.0
+
+    for i in range(M):
+        w_tot += np.float64(w[i])
+        w_sq += np.float64(w[i]) * np.float64(w[i])
+
     expected_diff = 0.0
-    β_0 = 0.0
-    β_1 = 0.0
+    first = 0.0  # sum_i (fct[i] - centre) w[i]
+    second = 0.0  # sum_i (fct[i] - centre) w[i] * sum_{j < i} w[j]
+    prefix = 0.0
 
-    w_sum = np.cumsum(w)
+    for i in range(M):
+        wi = np.float64(w[i])
+        diff = np.float64(fct[i]) - centre
+        expected_diff += np.abs(np.float64(fct[i]) - obs64) * wi
+        first += diff * wi
+        second += diff * wi * prefix
+        prefix += wi
 
-    for i, forecast in enumerate(fct):
-        expected_diff += np.abs(forecast - obs) * w[i]
-        β_0 += forecast * w[i]
-        β_1 += forecast * w[i] * (w_sum[i] - w[i])
-
-    fair_c = 1 - np.sum(w**2)
-
-    out[0] = expected_diff + β_0 - 2 * β_1 / fair_c
+    fair_c = w_tot * w_tot - w_sq  # 0 for a single member: NaN, as before
+    out[0] = expected_diff / w_tot + first / w_tot - 2 * second / fair_c
 
 
 @guvectorize("(),(n),(n)->()", cache=True)

@@ -476,6 +476,184 @@ def test_crps_ensemble_tied_members_order(estimator, weighted, backend, to_backe
     np.testing.assert_allclose(np.asarray(res_perm), np.asarray(res), rtol=rtol)
 
 
+def _pwm_reference(obs, fct, w=None):
+    """The PWM estimator in float64 on the inputs as given (members sorted,
+    weights normalised in float64), i.e. a high-precision result for those
+    rounded values.
+
+    The members are centred before the weights are applied, as in the
+    implementation: the uncentred ``β_0 - 2β_1`` loses the spread to
+    cancellation in float64 too at a 1e5 offset.
+    """
+    obs = np.asarray(obs, dtype=np.float64)
+    fct = np.sort(np.asarray(fct, dtype=np.float64), axis=-1)
+    M = fct.shape[-1]
+    centred = fct - fct[..., M // 2 : M // 2 + 1]
+    if w is None:
+        coef = (M - 1 - 2 * np.arange(M)) / (M * (M - 1))
+        return np.abs(obs[..., None] - fct).sum(-1) / M + (coef * centred).sum(-1)
+    w = np.asarray(w, dtype=np.float64)
+    w = w / w.sum(-1, keepdims=True)
+    w_tot = w.sum(-1)
+    w_sq = (w * w).sum(-1)
+    w_cum = np.cumsum(w, -1)
+    coef = (
+        w / w_tot[..., None] - 2 * w * (w_cum - w) / ((w_tot * w_tot - w_sq)[..., None])
+    )
+    return (np.abs(obs[..., None] - fct) * w).sum(-1) / w_tot + (coef * centred).sum(-1)
+
+
+@pytest.mark.parametrize("weighted", [False, True], ids=["uw", "w"])
+@pytest.mark.parametrize("offset", [0.0, 1e3, 1e4, 1e5], ids=lambda o: f"off{o:g}")
+@pytest.mark.parametrize("M", [3, 5, 11, 100])
+def test_crps_ensemble_pwm_float32_offset_precision(M, offset, weighted, paths_agree):
+    """A common offset on float32 data must not lose the spread: the PWM
+    estimator used to cancel the offset in ``β_0 - 2β_1`` and drift by up to
+    ~20%. Both paths must stay within 1e-5 of a float64 reference on the same
+    rounded inputs, and of each other."""
+    rng = np.random.default_rng(7)
+    N = 20
+    # data of order one plus a constant offset, the regime the estimator is for
+    obs0 = 5.0 + rng.normal(size=N)
+    fct0 = 5.0 + rng.normal(size=(N, M))
+    kwargs = {}
+    if weighted:
+        w0 = rng.uniform(0.1, 1.0, size=(N, M)).astype(np.float32)
+        kwargs["ens_w"] = w0
+    obs = (obs0 + offset).astype(np.float32)
+    fct = (fct0 + offset).astype(np.float32)
+    # the pipeline sorts the members and reorders the weights with them
+    order = np.argsort(fct, axis=-1)
+    ref_w = None
+    if weighted:
+        ref_w = np.take_along_axis(w0, order, axis=-1)
+    ref = _pwm_reference(obs, fct, ref_w)
+    numba_res, array_res = paths_agree(
+        sr.crps_ensemble, obs, fct, estimator="pwm", **kwargs
+    )[0:2]
+    n = np.asarray(numba_res, dtype=np.float64)
+    a = np.asarray(array_res, dtype=np.float64)
+    # the score is O(1) here; atol covers the rows where it nearly cancels
+    np.testing.assert_allclose(n, ref, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(a, ref, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(n, a, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("weighted", [False, True], ids=["uw", "w"])
+@pytest.mark.parametrize("offset", [0.0, 1e4, 1e5], ids=lambda o: f"off{o:g}")
+@pytest.mark.parametrize("M", [3, 11, 100])
+def test_crps_ensemble_pwm_float32_offset_accuracy_array_path(M, offset, weighted):
+    """The numpy array path alone (no numba needed) is accurate at a large
+    offset: within 1e-5 of a float64 reference on the same rounded inputs."""
+    rng = np.random.default_rng(11)
+    N = 20
+    obs = (5.0 + rng.normal(size=N) + offset).astype(np.float32)
+    fct = (5.0 + rng.normal(size=(N, M)) + offset).astype(np.float32)
+    ens_w = rng.uniform(0.1, 1.0, size=(N, M)).astype(np.float32)
+    kwargs = {"ens_w": ens_w} if weighted else {}
+    with sr.config_context(numba=False):
+        res = np.asarray(
+            sr.crps_ensemble(obs, fct, estimator="pwm", **kwargs), dtype=np.float64
+        )
+    if weighted:  # the reference sorts the members and the weights with them
+        order = np.argsort(fct, axis=-1)
+        ref_w = np.take_along_axis(ens_w, order, axis=-1)
+    else:
+        ref_w = None
+    ref = _pwm_reference(obs, fct, ref_w)
+    np.testing.assert_allclose(res, ref, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("weighted", [False, True], ids=["uw", "w"])
+@pytest.mark.parametrize("numba_mode", [False, True], ids=["array", "numba"])
+def test_crps_ensemble_pwm_float64_huge_offset_matches_fair(weighted, numba_mode):
+    """float64 data with a 1e12 offset: the uniform-weight PWM estimate must
+    agree with ``estimator="fair"`` (the same quantity) to 1e-9."""
+    rng = np.random.default_rng(8)
+    N, M = 8, 12
+    obs = rng.normal(size=N) + 1e12
+    fct = rng.normal(size=(N, M)) + 1e12
+    ens_w = np.ones((N, M)) / M if weighted else None
+    with sr.config_context(numba=numba_mode):
+        pwm = np.asarray(sr.crps_ensemble(obs, fct, ens_w=ens_w, estimator="pwm"))
+        fair = np.asarray(sr.crps_ensemble(obs, fct, ens_w=ens_w, estimator="fair"))
+    np.testing.assert_allclose(pwm, fair, rtol=1e-9, atol=1e-9)
+
+
+@pytest.mark.parametrize("weighted", [False, True], ids=["uw", "w"])
+def test_crps_ensemble_pwm_float32_dtype(
+    weighted, backend, to_backend, to_backend_float32
+):
+    """float32 observations, members and weights still give a float32 result,
+    at a large offset too; mixed float32/float64 gives the promoted float64."""
+    rng = np.random.default_rng(9)
+    N, M = 6, 9
+    obs = to_backend_float32(rng.normal(size=N) + 1e5)
+    fct = to_backend_float32(rng.normal(size=(N, M)) + 1e5)
+    ens_w = to_backend_float32(rng.uniform(0.1, 1.0, size=(N, M)))
+    for shift in (0.0, 1e5):
+        res = sr.crps_ensemble(
+            obs + shift,
+            fct + shift,
+            ens_w=ens_w if weighted else None,
+            estimator="pwm",
+        )
+        assert res.dtype == fct.dtype
+        if backend == "jax":  # no float64 without x64
+            continue
+        obs64 = to_backend(np.asarray(obs, dtype=np.float64) + shift)
+        res = sr.crps_ensemble(
+            obs64,
+            fct + shift,
+            ens_w=ens_w if weighted else None,
+            estimator="pwm",
+        )
+        assert res.dtype == np.float64
+
+
+@pytest.mark.parametrize("weighted", [False, True], ids=["uw", "w"])
+def test_crps_ensemble_pwm_scale_linearly(weighted):
+    """After the sort, the estimator's time and temporary storage grow only
+    linearly with the ensemble size (numpy array path, measured on the core
+    functions so the sort and dispatch are outside)."""
+    import time
+    import tracemalloc
+
+    from scoringrules.backend import get_namespace
+    from scoringrules.core import crps
+
+    rng = np.random.default_rng(13)
+    N = 100
+
+    def measure(M):
+        obs = rng.normal(size=N)
+        fct = np.sort(rng.normal(size=(N, M)), axis=-1)
+        w = rng.uniform(0.1, 1.0, size=(N, M))
+        w /= w.sum(-1, keepdims=True)
+        xp = get_namespace(obs, fct)
+        if weighted:
+            call = lambda: crps.ensemble_w(obs, fct, w, "pwm", xp=xp)  # noqa: E731
+        else:
+            call = lambda: crps.ensemble(obs, fct, "pwm", xp=xp)  # noqa: E731
+        call()  # warm up
+        tracemalloc.start()
+        call()
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        timings = []
+        for _ in range(5):
+            t = time.perf_counter()
+            call()
+            timings.append(time.perf_counter() - t)
+        return peak, min(timings)
+
+    M1, M2 = 1000, 4000  # 4x the members
+    p1, t1 = measure(M1)
+    p2, t2 = measure(M2)
+    assert p2 <= 5 * p1, (p1, p2)  # linear: 4x, quadratic: 16x
+    assert t2 <= 10 * t1, (t1, t2)  # generous: timings are noisy
+
+
 @pytest.mark.parametrize("case", [c for c in UV_CASES if not c.startswith("nan_")])
 def test_crps_quantile_paths_agree(case, paths_agree):
     obs, fct, kwargs = uv_ensemble_inputs(case, 7, weighted=False)

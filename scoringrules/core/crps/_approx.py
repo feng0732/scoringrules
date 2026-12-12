@@ -53,13 +53,34 @@ def _crps_ensemble_nrg(obs: "Array", fct: "Array", *, xp) -> "Array":
 
 
 def _crps_ensemble_pwm(obs: "Array", fct: "Array", *, xp) -> "Array":
-    """CRPS estimator based on the probability weighted moment (PWM) form."""
+    """CRPS estimator based on the probability weighted moment (PWM) form.
+
+    The PWM weights of the members, ``(M - 1 - 2 i) / (M (M - 1))``, sum to
+    zero, so the members are first centred on one of them and the weights are
+    applied to those differences. A common offset (e.g. data around 1e5 in
+    float32) then cancels analytically instead of being cancelled in a rounded
+    ``β_0 - 2β_1``, which would lose the spread to the offset's rounding.
+
+    The products and the sum are evaluated in a wide float dtype (float64 on
+    numpy) and the result cast back: the two terms with opposite signs can
+    nearly cancel, and float32 rounding of ``coef * centred`` alone would show
+    up in the relative error of a small score. The numba gufunc accumulates in
+    float64 too, so both paths agree.
+    """
     M: int = fct.shape[-1]
-    expected_diff = xp.sum(xp.abs(obs[..., None] - fct), axis=-1) / M
-    β_0 = xp.sum(fct, axis=-1) / M
-    i = xp.arange(0, M, dtype=xp.float_dtype(fct), device=xp.device(fct))
-    β_1 = xp.sum(fct * i, axis=-1) / (M * (M - 1.0))
-    return expected_diff + β_0 - 2.0 * β_1
+    obs = xp.asarray(obs)
+    # the promoted float dtype, as the other estimators and the gufunc return
+    dtype = xp.result_type(obs, fct)
+    if not xp.isdtype(dtype, "real floating"):
+        dtype = xp.float_dtype(fct)
+    wide = xp.wide_float_dtype(dtype)
+    members = xp.astype(fct, wide)
+    obs_wide = xp.astype(obs, wide)
+    i = xp.arange(0, M, dtype=wide, device=xp.device(fct))
+    coef = (M - 1 - 2 * i) / (M * (M - 1))
+    centred = members - members[..., M // 2 : M // 2 + 1]
+    expected_diff = xp.sum(xp.abs(obs_wide[..., None] - members), axis=-1) / M
+    return xp.astype(expected_diff + xp.sum(coef * centred, axis=-1), dtype)
 
 
 def _crps_ensemble_akr(obs: "Array", fct: "Array", *, xp) -> "Array":

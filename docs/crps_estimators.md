@@ -97,6 +97,15 @@ equivalent to the other forms listed in this section. Without rescaling by $(M -
 we recover the *fair* version of the CRPS, which is discussed in more detail in the following
 sections.
 
+Since the weights $1/M - 2(i - 1)/(M(M - 1))$ of the members in
+$\hat{\beta_0} - 2\hat{\beta_1}$ sum to zero, the implementation applies them to the
+members centred on one of them, $x_{(i)} - x_{(k)}$, instead of to $x_{(i)}$ itself
+(the weighted variant centres them the same way). The two forms are identical in exact
+arithmetic, but centring makes a common offset (e.g. temperatures in kelvin, or data
+around $10^5$ in single precision) cancel analytically rather than through a rounded
+difference of two large weighted sums, which would lose the spread of the ensemble to
+the offset's rounding.
+
 
 ### Integral form (INT)
 

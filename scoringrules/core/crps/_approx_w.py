@@ -56,12 +56,42 @@ def _crps_ensemble_nrg_w(obs: "Array", fct: "Array", w: "Array", *, xp) -> "Arra
 
 
 def _crps_ensemble_pwm_w(obs: "Array", fct: "Array", w: "Array", *, xp) -> "Array":
-    """CRPS estimator based on the probability weighted moment (PWM) form."""
-    w_sum = xp.cumsum(w, axis=-1)
-    expected_diff = xp.sum(xp.abs(obs[..., None] - fct) * w, axis=-1)
-    β_0 = xp.sum(fct * w, axis=-1)
-    β_1 = xp.sum(fct * w * (w_sum - w), axis=-1) / (1 - xp.sum(w * w, axis=-1))
-    return expected_diff + β_0 - 2.0 * β_1
+    """CRPS estimator based on the probability weighted moment (PWM) form.
+
+    As in the unweighted estimator, the members are centred on one of them
+    before the PWM weights are applied. The weights
+    ``w_i / W - 2 w_i (C_i - w_i) / (W² - S)`` (``W = sum w``, ``S = sum w²``
+    and ``C`` the cumulative sum of ``w``) sum to zero, so a common offset
+    cancels analytically instead of through a rounded ``β_0 - 2β_1``.
+
+    The cumulative sum, the products and the total are evaluated in a wide
+    float dtype (float64 on numpy), as in the numba gufunc, and the result is
+    cast back. float32 rounding of a long cumulative sum leaves the
+    coefficients with a non-zero sum that the spread amplifies, and the two
+    terms with opposite signs can nearly cancel.
+    """
+    M: int = fct.shape[-1]
+    obs = xp.asarray(obs)
+    # the promoted float dtype, as the other estimators and the gufunc return
+    dtype = xp.result_type(obs, fct)
+    if not xp.isdtype(dtype, "real floating"):
+        dtype = xp.float_dtype(fct)
+    wide = xp.wide_float_dtype(dtype)
+    members = xp.astype(fct, wide)
+    obs_wide = xp.astype(obs, wide)
+    w_wide = xp.astype(w, wide)
+    w_tot = xp.sum(w_wide, axis=-1)
+    w_sq = xp.sum(w_wide * w_wide, axis=-1)
+    w_cum = xp.cumsum(w_wide, axis=-1)
+    coef = (
+        w_wide / w_tot[..., None]
+        - 2.0 * w_wide * (w_cum - w_wide) / ((w_tot * w_tot - w_sq)[..., None])
+    )
+    centred = members - members[..., M // 2 : M // 2 + 1]
+    expected_diff = (
+        xp.sum(xp.abs(obs_wide[..., None] - members) * w_wide, axis=-1) / w_tot
+    )
+    return xp.astype(expected_diff + xp.sum(coef * centred, axis=-1), dtype)
 
 
 def _crps_ensemble_qd_w(obs: "Array", fct: "Array", w: "Array", *, xp) -> "Array":

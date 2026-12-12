@@ -123,23 +123,32 @@ def _crps_ensemble_fair_gufunc(obs: np.ndarray, fct: np.ndarray, out: np.ndarray
 
 @guvectorize("(),(n)->()", cache=True)
 def _crps_ensemble_pwm_gufunc(obs: np.ndarray, fct: np.ndarray, out: np.ndarray):
-    """CRPS estimator based on the probability weighted moment (PWM) form."""
+    """CRPS estimator based on the probability weighted moment (PWM) form.
+
+    The members are centred on the middle one before the PWM weights
+    ``(M - 1 - 2 i) / (M (M - 1))``, which sum to zero, are applied: a common
+    offset then cancels analytically instead of through a rounded
+    ``β_0 - 2β_1``. The differences and the accumulators are float64 for every
+    input dtype, as on the array path, so float32 input does not lose the
+    spread to cancellation either.
+    """
     M = fct.shape[-1]
 
-    if np.isnan(obs):
+    if np.isnan(obs) or M == 0:
         out[0] = np.nan
         return
 
+    obs64 = np.float64(obs)
+    centre = np.float64(fct[M // 2])
     expected_diff = 0.0
-    β_0 = 0.0
-    β_1 = 0.0
+    weighted = 0.0
 
-    for i, forecast in enumerate(fct):
-        expected_diff += np.abs(forecast - obs)
-        β_0 += forecast
-        β_1 += forecast * i
+    for i in range(M):
+        diff = np.float64(fct[i]) - centre
+        expected_diff += np.abs(np.float64(fct[i]) - obs64)
+        weighted += (M - 1 - 2 * i) * diff
 
-    out[0] = expected_diff / M + β_0 / M - 2 * β_1 / (M * (M - 1))
+    out[0] = expected_diff / M + weighted / (M * (M - 1))
 
 
 @guvectorize("(),(n)->()", cache=True)

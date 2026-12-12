@@ -128,6 +128,19 @@ class ArrayAPINamespace:
         info = self._xp.__array_namespace_info__()
         return info.default_dtypes(device=self.device(x))["real floating"]
 
+    def wide_float_dtype(self, dtype):
+        """A wider real floating dtype for intermediate accumulations, or
+        ``dtype`` itself when the framework has no wider one.
+
+        Numpy (and so numba) always has float64; jax without x64 and torch on
+        devices without float64 (MPS) do not, and there the promoted float
+        dtype is used. Only numpy is widened, and never down: long double
+        stays long double like the rest of the array path. The numba gufuncs
+        it is compared with accumulate in float64."""
+        if is_numpy_namespace(self._xp):
+            return self._xp.result_type(dtype, self._xp.float64)
+        return dtype
+
     def size(self, x):
         # The array-API standard does not expose a ``size`` free function and
         # array-api-compat's torch namespace lacks one; the element count is a
